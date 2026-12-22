@@ -49,14 +49,15 @@
   // A team as tiles: each one's sprite with its rank, name and level (slim: the level on hover only), marking who leaves
   // the party or the buddy spot (the game takes them out when sent) or is on a Candy Factory run; faded, who cannot go
   // now (why, as ugOut has it; else who is on a Candy Factory run), all of it on hover
-  function ugTeamHTML(mons, twins, why = null, slim = false) {
+  function ugTeamHTML(mons, twins, why = null, slim = false, assumed = null) {
     const t = T(), S = NS.Game.S, party = new Set(S.team || []), buddy = S.buddy?.uid, candy = ugCandy();
     return `<div class="cc-ugmems">${mons.map((m) => {
       const tag = candy.has(m.uid) ? t.ugInCandy : party.has(m.uid) ? t.ugInParty : buddy && m.uid === buddy ? t.ugBuddy : '', tw = twins?.get(m.uid), r = rankOf(m);
       const out = why ? why(m) : candy.has(m.uid) ? tag : '';
-      const tip = [rawName(m.id), tw || `Lv.${+m.level || 1}`, m.shiny && t.monShiny, r && t.rankTip(RANKS[r] || r), out || tag].filter(Boolean).join(' · ');
+      const a = assumed?.get(m.uid);
+      const tip = [rawName(m.id), a ? `Lv.${a.from} → Lv.${a.to}` : tw || `Lv.${+m.level || 1}`, m.shiny && t.monShiny, r && t.rankTip(RANKS[r] || r), out || tag].filter(Boolean).join(' · ');
       const sub = `${slim ? '' : `Lv.${+m.level || 1}`}${tag ? `<em>${tag}</em>` : ''}`;
-      return `<span class="cc-ugmem${out ? ' cc-ugout' : ''}" title="${esc(tip)}"><span class="cc-pic">${spr(m.id, 30, 26, !!m.shiny)}${shinyBadge(m)}${rankBadge(r)}</span><span><b>${nameOf(m.id)}</b>${sub ? `<small>${sub}</small>` : ''}</span></span>`;
+      return `<span class="cc-ugmem${out ? ' cc-ugout' : ''}" title="${esc(tip)}"><span class="cc-pic">${spr(m.id, 30, 26, !!m.shiny)}${shinyBadge(m)}${rankBadge(r)}${a ? `<i class="cc-lvb cc-lvup">Lv.${a.to}</i>` : ''}</span><span><b>${nameOf(m.id)}</b>${sub ? `<small>${sub}</small>` : ''}</span></span>`;
     }).join('')}</div>`;
   }
   // Each bay once: a free one as a line, with what its team as it stands gets on known seeds on the run it leaves on
@@ -110,12 +111,14 @@
       // On known seeds the plan foresees each run leaving in its order, the tunnels they draw too: it asks to work it out
       // again once one leaves out of it, once one of its Pokémon is no longer as it was worked out, or once the round is
       // out (when every bay is back, its tunnels all known)
-      const redo = ugBest.day !== st.day ? t.ugTeamsStale : !st.left ? '' : live.moved ? t.ugMoved : live.changed ? t.ugChanged
+      const redo = ugBest.day !== st.day ? t.ugTeamsStale : !st.left ? '' : live.moved ? t.ugMoved
+        : !!ugBest.rank100 !== ugRank100 ? t.ugRank100Stale : live.changed ? t.ugChanged
         : ugBest.n == null ? (live.since ? t.ugReplan : '') : live.steps.length ? '' : t.ugRoundOut;
       body = (redo ? note(redo) : '')
+        + (st.left && ugBest.plan.assumed?.size ? `<div class="cc-ugn">${t.ugRank100Note}</div>` : '')
         + (st.left ? ugPlanHTML(st, bays, live, go, twins, why) : `<div class="cc-empty">${t.ugNoneLeft}</div>`);
     }
-    return `<div class="cc-sec"><div class="cc-label"><span>${t.ugPlan}</span>${helpBtn('ugPlan')}${btn}</div>${bar}${body}</div>`;
+    return `<div class="cc-sec"><div class="cc-label"><span>${t.ugPlan}</span>${helpBtn('ugPlan')}${btn}</div>${tog('ugrank100', ugRank100, t.ugRank100, t.ugRank100Tip, ugJob ? ' disabled' : '')}${bar}${body}</div>`;
   }
   // What to send (ugLive): each planned bay with its tunnel and team, marked to send now or once back, numbered on known
   // seeds in the order to send them (gone once one leaves out of it), with its start floor and the floors it gets to and,
@@ -139,7 +142,7 @@
       const [apply, note] = x.mons ? ugApplyHTML(st, x, out) : ['', ''];
       const loot = exact && !live.moved && x.sum ? ugChips(x.sum) : '';
       const right = !x.mons || (exact && live.moved) ? '' : exact ? deep(x.start, x.floors, t.ugReachTip) : deep(x.start, x.floors, t.ugReachAboutTip, true);
-      const body = x.mons ? `${ugTeamHTML(x.mons, twins, why, true)}${loot || apply ? `<div class="cc-ugfoot">${loot}${apply}</div>` : ''}${note}` : `<div class="cc-ugn">${t.ugAny}</div>`;
+      const body = x.mons ? `${ugTeamHTML(x.mons, twins, why, true, ugBest.plan.assumed)}${loot || apply ? `<div class="cc-ugfoot">${loot}${apply}</div>` : ''}${note}` : `<div class="cc-ugn">${t.ugAny}</div>`;
       return row([exact && t.ugNth(i + 1), bay, ugThemeTag(x.th)].filter(Boolean).join(' · '), tag, body, first, right);
     }).join('');
     // Each round under its line, but the first one left once the plan's bays have all left
@@ -148,7 +151,7 @@
       if (h.round !== round) { round = h.round; html += `<div class="cc-ugh cc-uglater"><b>${t.ugRound}</b></div>`; }
       // A tunnel it surely goes to in the head, as for the plan's bays; else those it may go to on a line of their own
       const sure = h.odds.length === 1 ? h.odds[0][0] : null;
-      html += row([t.ugNth(h.seed - n + 1), h.bay != null && t.ugBay(h.bay + 1), sure && ugThemeTag(sure)].filter(Boolean).join(' · '), '', `${sure ? '' : ugOddsHTML(h.odds)}${ugTeamHTML(h.mons, twins, why, true)}`, false, deep(h.start, h.floors, t.ugReachLaterTip, true));
+      html += row([t.ugNth(h.seed - n + 1), h.bay != null && t.ugBay(h.bay + 1), sure && ugThemeTag(sure)].filter(Boolean).join(' · '), '', `${sure ? '' : ugOddsHTML(h.odds)}${ugTeamHTML(h.mons, twins, why, true, ugBest.plan.assumed)}`, false, deep(h.start, h.floors, t.ugReachLaterTip, true));
     }
     const more = live.more - later.length;
     return `<div class="cc-ugs">${html}${more > 0 ? `<div class="cc-ugn">${t.ugMore(more)}</div>` : ''}</div>`;

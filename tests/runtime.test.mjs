@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../pokecatch-catch-compass.user.js', import.meta.url), 'utf8');
+const rawSource = readFileSync(new URL('../pokecatch-catch-compass.user.js', import.meta.url), 'utf8');
+// Source slices use LF delimiters even on Windows checkouts.
+const source = rawSource.replaceAll('\r\n', '\n');
 // Execute the shipped state machine with an isolated game, clock and storage.
 const core = source.slice(source.indexOf('  // ---------- Read-only handle'), source.indexOf('  // ---------- Pokémon names,'));
 const tick = source.slice(source.indexOf('  function tick(force)'), source.indexOf('  const start ='));
@@ -6286,7 +6288,7 @@ test("updates: a copy from GitHub reads the header of the script there at most e
 });
 test('build: the userscript is what src/ holds, its parts in the order of their names', () => {
   const at = (p) => new URL(`../${p}`, import.meta.url), parts = readdirSync(at('src/')).filter((f) => f.endsWith('.js')).sort();
-  assert.ok(source === parts.map((f) => readFileSync(at(`src/${f}`), 'utf8')).join(''), 'src/ changed since: run node build.mjs');
+  assert.ok(rawSource === parts.map((f) => readFileSync(at(`src/${f}`), 'utf8')).join(''), 'src/ changed since: run node build.mjs');
 });
 // Copies installed run on every build of the @builds line, so a release may only take over the line of the one before it
 // when its code is the same
@@ -6323,7 +6325,7 @@ test("greasy fork: every @name and @description fits Greasy Fork's limits, and t
   const keys = [...head.matchAll(/^\/\/ @(name|description)(?::[\w-]+)? +(.+)$/gm)];
   assert.ok(keys.length >= 4);
   for (const [line, key, value] of keys) assert.ok([...value].length <= { name: 100, description: 500 }[key], line.slice(0, 40));
-  assert.ok(source.length <= 2 * 1024 * 1024);
+  assert.ok(rawSource.length <= 2 * 1024 * 1024);
 });
 // The Underground on a fake game, the game's simulate faked; every wall roll draws money or a geode of the given tier
 // alike. Each simulation yields a turn to the page in between. The game is linked to an account and, as before the solo
@@ -6361,6 +6363,96 @@ const ugUids = (team) => Array.from(team.mons, (m) => m.uid).sort();
 // The plan's bays as [bay, tunnel, kept its tunnel's top (0) or chose among the Pokémon the others leave (null), team, floors]
 const ugSent = (plan) => Array.from(plan.steps, (x) => [x.bay, x.th, x.k, ugUids(x), x.floors]);
 const UG_TWO = [{ key: 'volcanic', name: 'Volcaniques', types: [] }, { key: 'flooded', name: 'Inondées', types: [] }];
+test('underground ranked training: strict opt-in, persisted only while idle and holding the lock', () => {
+  for (const value of [undefined, '"false"', '1', '{}', 'bad']) {
+    const g = ugGame({ stored: value ? { 'cc-ugRank100': value } : {} });
+    assert.equal(g.run('ugRank100'), false);
+  }
+  const g = ugGame({});
+  g.run('setUgRank100(true)');
+  assert.equal(g.values.get('cc-ugRank100'), 'true');
+  assert.equal(g.run('ugRank100'), true);
+  g.run('ugJob = {}; setUgRank100(false)');
+  assert.equal(g.values.get('cc-ugRank100'), 'true');
+  g.ns.TabLock.lost = true;
+  assert.equal(g.run('ugJob = null; setUgRank100(false); ugRank100'), true);
+  assert.equal(g.values.get('cc-ugRank100'), 'true');
+});
+test('underground ranked training: only the extended field protects a higher rank, with safe caps and stats', () => {
+  const mons = [0, 3, 1, 1, 1, 1].map((rank, i) => ({ ...ugMon(String(i), i ? 10 : 100), level: i ? 10 : 100, rank }));
+  const g = ugGame({ mons, holdsOne: () => true });
+  g.ns.CONFIG.MAX_LEVEL = 75;
+  g.ns.Game.rankOf = () => { throw Error('rank'); };
+  g.ns.Game.capFor = (m) => [0, 120, NaN, 10, 60, 60][m.uid];
+  g.ns.Game.statsOf = (m) => ({ hp: m.uid === '4' ? 10 : m.uid === '5' ? NaN : m.level });
+  const cap = g.run('const base = ugPool(ugState()), cap = ugCapPool(ugState(), base); cap');
+  assert.deepEqual(Array.from(cap.pool, (p) => p.rank), [0, 3, 1, 1, 1, 1]);
+  assert.deepEqual(Array.from(cap.assumed, ([id, a]) => [id, a.to]), [['1', 100], ['2', 75]]);
+  assert.equal(g.run('ugField(base.slice(0, 2)).length'), 1);
+  assert.equal(g.run('ugField(cap.pool.slice(0, 2), true)[0].mon.uid'), '1');
+  g.ns.CONFIG.MAX_LEVEL = 0;
+  assert.equal(g.run('ugSafeCap(base[2].mon)'), 100);
+});
+test('underground ranked training: regional cap in search and battle, real members restored, badges only on recommendations', async () => {
+  for (const seeded of [false, true]) {
+    const mons = [5, 25, 30, 35].map((level, i) => ({ uid: String(i), id: i + 1, level, rank: +!i, xp: 4, hp: 2, status: 'x', nested: { n: 1 } }));
+    const before = JSON.stringify(mons), seen = [];
+    const g = ugGame({ seeded, mons, ug: { PER_DAY: 1 }, under: { next: { 0: 'volcanic' } }, simulate: async (team) => {
+      seen.push(...team);
+      return { floors: team.reduce((s, m) => s + m.level, 0) };
+    } });
+    g.ns.Game.capFor = () => 60;
+    g.ns.Game.statsOf = (m) => {
+      if (m.level === 60) m.nested.n++;
+      return { hp: m.level };
+    };
+    const base = await ugTeamsOf(g);
+    assert.equal(base.rank100, false);
+    assert.ok(!seen.some((m) => m.level === 60));
+    g.run('setUgRank100(true)');
+    const out = await ugTeamsOf(g), team = out.plan.steps[0];
+    assert.ok(out.rank100 && out.plan.total > base.plan.total);
+    assert.deepEqual(ugUids(team), ['0', '2', '3']);
+    assert.deepEqual([...out.plan.assumed.keys()], ['0']);
+    assert.ok(team.mons.every((m) => m === mons[m.uid]));
+    assert.equal(g.run('ugLive(ugState()).changed'), false);
+    const trained = seen.filter((m) => m.level === 60);
+    assert.ok(trained.length && trained.every((m) => m.uid === '0' && m.xp === 0 && !('hp' in m) && !('status' in m)));
+    assert.equal(JSON.stringify(mons), before);
+    const html = () => ugTab(g).run('ugTeamsHTML(ugState())'), stale = g.run('T().ugRank100Stale');
+    assert.match(html(), /class="cc-lvb cc-lvup">Lv\.60<\/i>/);
+    assert.ok(html().includes('Lv.5 → Lv.60') && html().includes(g.run('T().ugRank100Note')));
+    assert.ok(!html().includes(g.run('T().ugChanged')));
+    g.run('setUgRank100(false)');
+    assert.ok(html().includes(stale));
+    g.run('setUgRank100(true)');
+    assert.ok(!html().includes(stale));
+    g.run('ugJob = { done: 0, total: 1 }');
+    assert.match(html(), /data-act="ugrank100" disabled/);
+    g.state.under.slots = [{ id: 'a', bay: 0, theme: 'volcanic', start: 0, end: 9e15, mons: team.mons, res: { floors: 1 } }];
+    const today = g.run('ugTodayHTML(ugState())');
+    assert.ok(today.includes('Lv.5') && !today.includes('cc-lvup'));
+  }
+});
+test('underground ranked training: strict unrounded improvement, failures fall back and cancellation propagates even on memo hits', async () => {
+  const mons = [1, 2, 3].map((i) => ({ ...ugMon(String(i), 10), level: 10, rank: 1 }));
+  const g = ugGame({ seeded: true, mons, stored: { 'cc-ugRank100': 'true' } });
+  g.ns.Game.statsOf = (m) => ({ hp: m.level });
+  g.run(`let score, baseline;
+    ugDayPlan = async (st, pool, starts, n, job, byRank) => {
+      if (!byRank) return baseline = { total: 2.1, steps: [] };
+      if (score === 'stop') job.stop = true;
+      if (typeof score === 'string') throw Error('failed');
+      return { total: score, steps: [], later: [{ mons: [pool[0].mon] }] };
+    }`);
+  const find = (score) => g.run(`score = ${score}; ugFindTeams(ugState(), {})`);
+  for (const score of [2.1, 2, NaN, Infinity, '"error"']) assert.equal((await find(score)).plan, g.run('baseline'));
+  const plan = (await find(2.11)).plan;
+  assert.equal(plan.later[0].mons[0], mons[0]);
+  assert.deepEqual([...plan.assumed.keys()], ['1']);
+  await assert.rejects(find('"stop"'), /failed/);
+  await assert.rejects(g.run("ugSim([], 'volcanic', 1, 0, { stop: true, memo: new Map([['|volcanic|1|0', {}]]) })"), /stopped/);
+});
 test('underground teams: each bay sends the three going deepest in its next tunnel in the simulation, not the strongest on paper', async () => {
   // The highest stats are "paper"'s, but it gets nowhere; the a's dig Volcanic, the c's Flooded, the b's some of both
   const deep = { paper: { volcanic: 0, flooded: 0 } };
@@ -6761,6 +6853,7 @@ function ugTab(g) {
       esc: escLine(), big: 'const big = String;', itemSrc: 'const itemSrc = (k) => k;', nameOf: 'const nameOf = (id) => String(id);',
       spr: "const spr = (id) => `<i data-sp=\"${id}\"></i>`;", helpBtn: "const helpBtn = () => '';", doneHTML: 'const doneHTML = (s) => s;',
       RANKS: "const RANKS = [''];", rankOf: 'const rankOf = () => 0;', rankBadge: "const rankBadge = () => '';", shinyBadge: "const shinyBadge = () => '';",
+      tog: 'const tog = (act, on, label, tip, attrs) => `<button data-act="${act}"${attrs} aria-pressed="${on}">${label}</button>`;',
     }, ugTabSource + ugApplySource);
   }
   return g;

@@ -71,7 +71,7 @@
   // later: the runs after the plan's bays, each with its round, its bay, its tunnel's odds, and its floors and geodes
   // by tier on those odds.
   const UG_DAY = 3;
-  async function ugDayPlan(st, pool, starts, n0, job) {
+  async function ugDayPlan(st, pool, starts, n0, job, byRank = false) {
     const planned = ugPlanned(st), B = planned.length;
     if (!B) return null;
     const one = ugOneX(starts), least = UG_GEODE * (ugGeodeW()[0] || 1), byUid = new Map(pool.map((p) => [p.mon.uid, p]));
@@ -86,7 +86,7 @@
     const searches = new Map();
     const search = (r) => {
       const id = `${r.n}|${JSON.stringify(r.odds)}`;
-      if (!searches.has(id)) searches.set(id, ugTunnel(r.odds, pool, starts, [r.n], job, false));
+      if (!searches.has(id)) searches.set(id, ugTunnel(r.odds, pool, starts, [r.n], job, false, byRank));
       return searches.get(id);
     };
     const taken = (r) => new Set(runs.flatMap((x) => (x !== r && x.team ? x.team.mons.map((m) => m.uid) : [])));
@@ -172,7 +172,7 @@
       return { bay: r.bay, th: r.odds[0][0], k: t ? 0 : null, mons: t?.mons || null, start: t?.start || 1, floors: t?.floors || 0, seed: r.n, sum: t?.sum || null };
     });
     const later = runs.slice(B).filter((r) => r.team).map((r) => ({ seed: r.n, round: r.round, bay: r.bay, odds: r.odds, mons: r.team.mons, start: r.team.start, floors: r.team.floors, geodes: r.team.geodes }));
-    return { steps, later };
+    return { steps, later, total: runs.reduce((s, r) => s + (r.team?.value ?? 0), 0) };
   }
   // The plan's bays still to send, at most as many as the runs left today. A bay leaves the plan once it has gone since
   // the plan was worked out (it holds an expedition it did not hold then, or its next tunnel is not the one planned);
