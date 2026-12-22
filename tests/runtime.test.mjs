@@ -6402,10 +6402,20 @@ test('underground ranked training: regional cap in search and battle, real membe
       return { floors: team.reduce((s, m) => s + m.level, 0) };
     } });
     g.ns.Game.capFor = () => 60;
-    g.ns.Game.statsOf = (m) => {
+    g.ns.Game.statsOf = (m, full) => {
       if (m.level === 60) m.nested.n++;
-      return { hp: m.level };
+      return { hp: full === true ? m.level : Math.min(5, m.level), extra: 1000 };
     };
+    const extended = g.run('ugCapPool(ugState(), ugPool(ugState()))');
+    assert.deepEqual(Array.from(extended.pool, (p) => p.power), [60, 25, 30, 35]);
+    const statsOf = g.ns.Game.statsOf;
+    g.ns.Game.statsOf = (m, full) => {
+      if (full && m.uid === '1') throw Error('full stats');
+      return full && m.uid === '2' ? { extra: 1000 } : statsOf(m, full);
+    };
+    const fallback = g.run('ugCapPool(ugState(), ugPool(ugState()))');
+    assert.deepEqual(Array.from(fallback.pool, (p) => p.power), [60, 5, 5, 35]);
+    g.ns.Game.statsOf = statsOf;
     const base = await ugTeamsOf(g);
     assert.equal(base.rank100, false);
     assert.ok(!seen.some((m) => m.level === 60));
@@ -6420,7 +6430,7 @@ test('underground ranked training: regional cap in search and battle, real membe
     assert.ok(trained.length && trained.every((m) => m.uid === '0' && m.xp === 0 && !('hp' in m) && !('status' in m)));
     assert.equal(JSON.stringify(mons), before);
     const html = () => ugTab(g).run('ugTeamsHTML(ugState())'), stale = g.run('T().ugRank100Stale');
-    assert.match(html(), /class="cc-lvb cc-lvup">Lv\.60<\/i>/);
+    assert.ok(html().includes('<span class="cc-pic"><i data-sp="1"></i><i class="cc-rn"></i></span><span><b>1</b><small><em class="cc-lvup">Lv.60</em>'));
     assert.ok(html().includes('Lv.5 → Lv.60') && html().includes(g.run('T().ugRank100Note')));
     assert.ok(!html().includes(g.run('T().ugChanged')));
     g.run('setUgRank100(false)');
@@ -6433,6 +6443,91 @@ test('underground ranked training: regional cap in search and battle, real membe
     const today = g.run('ugTodayHTML(ugState())');
     assert.ok(today.includes('Lv.5') && !today.includes('cc-lvup'));
   }
+});
+// Run real searches without the fake page's timer queue, exposing the outer job to simulate.
+function ugTrainingGame(seeded, simulate, count = 3) {
+  const mons = Array.from({ length: count }, (_, i) => ({ uid: String(i), id: i + 1, level: i ? 30 + i : 5, rank: +!i }));
+  const g = ugGame({ seeded, mons, simulate, stored: { 'cc-ugRank100': 'true' }, ug: { PER_DAY: 1 }, under: { next: { 0: 'volcanic' } } });
+  g.ns.Game.capFor = () => 60;
+  g.ns.Game.statsOf = (m) => ({ hp: m.level });
+  g.run('globalThis.scheduler = { postTask: async (fn) => fn() }; const progress = { done: 0, total: 1, stop: false }');
+  return { g, job: g.run('progress'), find: () => g.run('ugFindTeams(ugState(), progress)') };
+}
+const ugLevels = (team) => ({ floors: team.reduce((s, m) => s + m.level, 0) });
+test('underground ranked training: a low ranked member outside both candidate lists wins after training', async () => {
+  const seen = [];
+  const { find } = ugTrainingGame(true, (team) => { seen.push(...team); return ugLevels(team); }, 12);
+  const { plan } = await find();
+  assert.ok(!seen.some((m) => m.level === 5) && seen.some((m) => m.level === 60));
+  assert.deepEqual(ugUids(plan.steps[0]), ['0', '10', '11']);
+  assert.ok(plan.assumed.has('0'));
+});
+test('underground ranked training: a failed baseline skips training and its failed run is retried', async () => {
+  let failed = false, trained = false, retries = 0, first;
+  const { find, job } = ugTrainingGame(false, (team, theme, start, n) => {
+    if (team.some((m) => m.level === 60)) trained = true;
+    else if (!failed) { failed = true; first = [start, n]; throw Error('baseline'); }
+    else if (start === first[0] && n === first[1]) retries++;
+    return ugLevels(team);
+  });
+  assert.ok(!(await find()).plan?.assumed && job.simFailed && !trained);
+  assert.ok((await find()).plan.assumed.has('0') && !job.simFailed && retries > 0);
+});
+test('underground ranked training: one failed training simulation discards the improved plan', async () => {
+  let calls = 0;
+  const { find, job } = ugTrainingGame(false, (team) => {
+    if (team.some((m) => m.level === 60) && !calls++) throw Error('training');
+    return ugLevels(team);
+  });
+  const { plan } = await find();
+  assert.ok(job.simFailed && calls > 1 && !plan.assumed);
+  assert.equal(plan.steps[0].floors, 68);
+});
+test('underground ranked training: stopping inside the last baseline simulation cancels either search', async () => {
+  for (const seeded of [false, true]) {
+    let last = 0, calls = 0;
+    const control = ugTrainingGame(seeded, (team) => { last++; return ugLevels(team); });
+    control.g.run('setUgRank100(false)');
+    await control.find();
+    const { find, job } = ugTrainingGame(seeded, (team) => {
+      if (++calls === last) job.stop = true;
+      return ugLevels(team);
+    });
+    await assert.rejects(find(), /stopped/);
+    assert.equal(calls, last);
+    assert.equal(job.memo.size, last - 1);
+  }
+});
+test('underground ranked training: unseeded progress reserves half for each search', async () => {
+  const samples = [];
+  const { find, job } = ugTrainingGame(false, (team) => {
+    samples.push([team.some((m) => m.level === 60), job.done / job.total]);
+    return ugLevels(team);
+  });
+  await find();
+  const first = samples.findIndex(([trained]) => trained);
+  assert.ok(first > 0 && samples[first][1] === 0.5);
+  assert.ok(samples.every(([trained, p]) => trained ? p >= 0.5 && p <= 1 : p >= 0 && p <= 0.5));
+  assert.ok(job.done <= job.total);
+});
+test('underground ranked training: twins keep stat totals and only remaining runs show the training note', async () => {
+  const { g } = ugTrainingGame(true, ugLevels, 6);
+  g.state.mons[5].id = 1;
+  ugTab(g);
+  await g.run('ugFindTeams(ugState(), progress).then((r) => ugBest = r)');
+  const html = () => g.run('ugTeamsHTML(ugState())'), note = g.run('T().ugRank100Note');
+  assert.ok(html().includes(g.run("T().ugTwinTip(5, 5).replace('Lv.5', 'Lv.5 → Lv.60')")));
+  assert.ok(html().includes(note));
+  g.run(`const step = ugBest.plan.steps[0], rest = NS.Game.S.mons.filter((m) => !step.mons.includes(m));
+    ugBest.plan.later = [{ ...step, odds: [['volcanic', 1]], seed: 1, round: 2 }];
+    ugBest.plan.steps = [{ ...step, mons: rest }]`);
+  assert.ok(html().includes(note));
+  g.state.under.n = 2;
+  assert.ok(!html().includes(note) && html().includes('cc-ugmems'));
+  g.run('ugBest.plan.steps = [step]; ugBest.plan.later[0].mons = rest');
+  g.state.under.n = 1;
+  g.state.under.slots = [{ id: 'sent', bay: 0, theme: 'volcanic', start: 0, end: 9e15, mons: g.run('step.mons') }];
+  assert.ok(!html().includes(note) && html().includes('cc-ugmems'));
 });
 test('underground ranked training: strict unrounded improvement, failures fall back and cancellation propagates even on memo hits', async () => {
   const mons = [1, 2, 3].map((i) => ({ ...ugMon(String(i), 10), level: 10, rank: 1 }));
@@ -6852,7 +6947,7 @@ function ugTab(g) {
     panelLoad(g, {
       esc: escLine(), big: 'const big = String;', itemSrc: 'const itemSrc = (k) => k;', nameOf: 'const nameOf = (id) => String(id);',
       spr: "const spr = (id) => `<i data-sp=\"${id}\"></i>`;", helpBtn: "const helpBtn = () => '';", doneHTML: 'const doneHTML = (s) => s;',
-      RANKS: "const RANKS = [''];", rankOf: 'const rankOf = () => 0;', rankBadge: "const rankBadge = () => '';", shinyBadge: "const shinyBadge = () => '';",
+      RANKS: "const RANKS = [''];", rankOf: 'const rankOf = (m) => m.rank || 0;', rankBadge: "const rankBadge = (r) => r ? '<i class=\"cc-rn\"></i>' : '';", shinyBadge: "const shinyBadge = () => '';",
       tog: 'const tog = (act, on, label, tip, attrs) => `<button data-act="${act}"${attrs} aria-pressed="${on}">${label}</button>`;',
     }, ugTabSource + ugApplySource);
   }

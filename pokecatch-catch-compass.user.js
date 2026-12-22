@@ -7229,9 +7229,16 @@
     if (!Number.isFinite(cap) || cap < 1) cap = NS.CONFIG?.MAX_LEVEL;
     return Number.isFinite(cap) && cap >= 1 ? Math.min(100, Math.floor(cap)) : 100;
   }
+  const ugPower = (stats) => UG_STATS.reduce((s, k) => s + (Number.isFinite(stats?.[k]) ? stats[k] : 0), 0);
   function ugCapPool(st, basePool) {
     const assumed = new Map(), pool = basePool.map((p) => {
-      const { mon } = p, lv = mon.level, rank = ugSafeRank(mon), entry = { ...p, rank };
+      const { mon } = p, lv = mon.level, rank = ugSafeRank(mon);
+      let stats = p.stats;
+      try {
+        const full = NS.Game.statsOf(mon, true);
+        if (UG_STATS.some((k) => Number.isFinite(full?.[k]))) stats = full;
+      } catch {}
+      const basePower = ugPower(stats), entry = { ...p, rank, stats, power: basePower };
       if (!rank || !Number.isInteger(lv) || lv < 1) return entry;
       const cap = ugSafeCap(mon);
       if (lv >= cap) return entry;
@@ -7239,11 +7246,10 @@
         const simMon = JSON.parse(JSON.stringify(mon));
         simMon.level = cap; simMon.xp = 0;
         delete simMon.hp; delete simMon.status;
-        const stats = NS.Game.statsOf(simMon);
-        const power = UG_STATS.reduce((s, k) => s + (Number.isFinite(stats[k]) ? stats[k] : 0), 0);
-        if (Number.isFinite(power) && power > p.power) {
+        const simStats = NS.Game.statsOf(simMon, true), simPower = ugPower(simStats);
+        if (Number.isFinite(simPower) && simPower > basePower) {
           assumed.set(mon.uid, { from: lv, to: cap });
-          return { ...entry, mon: simMon, stats, power };
+          return { ...entry, mon: simMon, stats: simStats, power: simPower };
         }
       } catch {}
       return entry;
@@ -7359,12 +7365,14 @@
     await simWait(job);
     if (job.stop) throw new Error('stopped');
     const at = Date.now();
-    let r = null;
-    try { r = await ugPlay(team, NS.Underground.themeOf(themeKey), start, n, (job.eng ||= {})); } catch (e) { fault('expedition', e); }
+    let r = null, ok = true;
+    try { r = await ugPlay(team, NS.Underground.themeOf(themeKey), start, n, (job.eng ||= {})); } catch (e) { ok = false; fault('expedition', e); }
+    if (job.stop) throw new Error('stopped');
+    if (!ok) job.simFailed = true;
     job.last = Date.now() - at;
     job.done++;
     const floors = Math.max(0, Math.floor(+r?.floors || 0)), out = job.exact ? ugRun(r, floors, start) : floors;
-    memo.set(key, out);
+    if (ok) memo.set(key, out);
     return out;
   }
   const ugMean = (list) => list.reduce((sum, v) => sum + v, 0) / Math.max(1, list.length);
@@ -7515,6 +7523,22 @@
     // With the search itself and the start floor's pick, for the plan's searches among the Pokémon other bays leave
     return { top: tops[0] || null, pick, team: settle };
   }
+  // Only the counters belong to a pass. All other reads and writes (including cancellation) reach the same job.
+  function ugPass(job, offset) {
+    const counts = { done: 0, total: 1 };
+    job.total = 100;
+    job.done = offset;
+    return new Proxy(job, {
+      get: (target, k) => k === 'done' || k === 'total' ? counts[k] : target[k],
+      set(target, k, v) {
+        if (k === 'done' || k === 'total') {
+          counts[k] = v;
+          target.done = offset + 50 * Math.min(1, counts.done / Math.max(1, counts.total));
+        } else target[k] = v;
+        return true;
+      },
+    });
+  }
   // The tunnels the plan's bays go to (ugPlanned), then what to send. A tunnel's search stands alone (its own threes,
   // its own floors in the memo), so the order changes nothing found. On known seeds the plan is the day's (ugDayPlan).
   // keys: each planned Pokémon as it was when the search began, to tell when one has changed since, meanwhile too (ugLive)
@@ -7529,25 +7553,29 @@
       const keys = new Map([...(plan?.steps || []), ...(plan?.later || [])].flatMap((x) => x.mons || []).map((m) => [m.uid, had.get(m.uid)]));
       return Object.assign(out, { plan, keys });
     };
-    const search = (list, byRank) => seeded ? ugDayPlan(st, list, starts, n0, job, byRank) : ugBayPlan(st, list, starts, job, byRank);
+    const cap = rankCap ? ugCapPool(st, pool) : null, twoPass = !!cap?.assumed.size;
+    const search = (list, byRank) => {
+      const pass = twoPass ? ugPass(job, byRank ? 50 : 0) : job;
+      return seeded ? ugDayPlan(st, list, starts, n0, pass, byRank) : ugBayPlan(st, list, starts, pass, byRank);
+    };
+    job.simFailed = false;
     let chosen = await search(pool, false);
-    if (rankCap && !job.stop) {
+    if (job.stop) throw new Error('stopped');
+    if (twoPass && !job.simFailed) {
+      job.simFailed = false;
       try {
-        const cap = ugCapPool(st, pool);
-        if (cap.assumed.size && !job.stop) {
-          const plan = await search(cap.pool, true);
-          if (job.stop) throw new Error('stopped');
-          if (Number.isFinite(plan?.total) && plan.total > (Number.isFinite(chosen?.total) ? chosen.total : -Infinity)) {
-            const realByUid = new Map(pool.map(({ mon }) => [mon.uid, mon]));
-            plan.assumed = new Map();
-            for (const team of [...plan.steps, ...(plan.later || [])]) {
-              if (team.mons) team.mons = team.mons.map((m) => {
-                if (cap.assumed.has(m.uid)) plan.assumed.set(m.uid, cap.assumed.get(m.uid));
-                return realByUid.get(m.uid) || m;
-              });
-            }
-            chosen = plan;
+        const plan = await search(cap.pool, true);
+        if (job.stop) throw new Error('stopped');
+        if (!job.simFailed && Number.isFinite(plan?.total) && plan.total > (Number.isFinite(chosen?.total) ? chosen.total : -Infinity)) {
+          const realByUid = new Map(pool.map(({ mon }) => [mon.uid, mon]));
+          plan.assumed = new Map();
+          for (const team of [...plan.steps, ...(plan.later || [])]) {
+            if (team.mons) team.mons = team.mons.map((m) => {
+              if (cap.assumed.has(m.uid)) plan.assumed.set(m.uid, cap.assumed.get(m.uid));
+              return realByUid.get(m.uid) || m;
+            });
           }
+          chosen = plan;
         }
       } catch (err) { if (job.stop) throw err; }
     }
@@ -14392,9 +14420,9 @@ ${prizes}`;
       const tag = candy.has(m.uid) ? t.ugInCandy : party.has(m.uid) ? t.ugInParty : buddy && m.uid === buddy ? t.ugBuddy : '', tw = twins?.get(m.uid), r = rankOf(m);
       const out = why ? why(m) : candy.has(m.uid) ? tag : '';
       const a = assumed?.get(m.uid);
-      const tip = [rawName(m.id), a ? `Lv.${a.from} → Lv.${a.to}` : tw || `Lv.${+m.level || 1}`, m.shiny && t.monShiny, r && t.rankTip(RANKS[r] || r), out || tag].filter(Boolean).join(' · ');
-      const sub = `${slim ? '' : `Lv.${+m.level || 1}`}${tag ? `<em>${tag}</em>` : ''}`;
-      return `<span class="cc-ugmem${out ? ' cc-ugout' : ''}" title="${esc(tip)}"><span class="cc-pic">${spr(m.id, 30, 26, !!m.shiny)}${shinyBadge(m)}${rankBadge(r)}${a ? `<i class="cc-lvb cc-lvup">Lv.${a.to}</i>` : ''}</span><span><b>${nameOf(m.id)}</b>${sub ? `<small>${sub}</small>` : ''}</span></span>`;
+      const tip = [rawName(m.id), a ? `Lv.${a.from} → Lv.${a.to}` : tw || `Lv.${+m.level || 1}`, a && tw?.replace(/^Lv\.\d+ · /, ''), m.shiny && t.monShiny, r && t.rankTip(RANKS[r] || r), out || tag].filter(Boolean).join(' · ');
+      const sub = `${a ? `<em class="cc-lvup">Lv.${a.to}</em>` : slim ? '' : `Lv.${+m.level || 1}`}${tag ? `<em>${tag}</em>` : ''}`;
+      return `<span class="cc-ugmem${out ? ' cc-ugout' : ''}" title="${esc(tip)}"><span class="cc-pic">${spr(m.id, 30, 26, !!m.shiny)}${shinyBadge(m)}${rankBadge(r)}</span><span><b>${nameOf(m.id)}</b>${sub ? `<small>${sub}</small>` : ''}</span></span>`;
     }).join('')}</div>`;
   }
   // Each bay once: a free one as a line, with what its team as it stands gets on known seeds on the run it leaves on
@@ -14452,7 +14480,6 @@ ${prizes}`;
         : !!ugBest.rank100 !== ugRank100 ? t.ugRank100Stale : live.changed ? t.ugChanged
         : ugBest.n == null ? (live.since ? t.ugReplan : '') : live.steps.length ? '' : t.ugRoundOut;
       body = (redo ? note(redo) : '')
-        + (st.left && ugBest.plan.assumed?.size ? `<div class="cc-ugn">${t.ugRank100Note}</div>` : '')
         + (st.left ? ugPlanHTML(st, bays, live, go, twins, why) : `<div class="cc-empty">${t.ugNoneLeft}</div>`);
     }
     return `<div class="cc-sec"><div class="cc-label"><span>${t.ugPlan}</span>${helpBtn('ugPlan')}${btn}</div>${tog('ugrank100', ugRank100, t.ugRank100, t.ugRank100Tip, ugJob ? ' disabled' : '')}${bar}${body}</div>`;
@@ -14491,7 +14518,10 @@ ${prizes}`;
       html += row([t.ugNth(h.seed - n + 1), h.bay != null && t.ugBay(h.bay + 1), sure && ugThemeTag(sure)].filter(Boolean).join(' · '), '', `${sure ? '' : ugOddsHTML(h.odds)}${ugTeamHTML(h.mons, twins, why, true, ugBest.plan.assumed)}`, false, deep(h.start, h.floors, t.ugReachLaterTip, true));
     }
     const more = live.more - later.length;
-    return `<div class="cc-ugs">${html}${more > 0 ? `<div class="cc-ugn">${t.ugMore(more)}</div>` : ''}</div>`;
+    const assumed = ugBest.plan.assumed;
+    const training = assumed?.size && [...steps, ...later].some((x) => x.mons?.some((m) => assumed.has(m.uid)));
+    return (training ? `<div class="cc-ugn">${t.ugRank100Note}</div>` : '')
+      + `<div class="cc-ugs">${html}${more > 0 ? `<div class="cc-ugn">${t.ugMore(more)}</div>` : ''}</div>`;
   }
   // The floors of an expedition's legendary and Supreme geodes ({ f, t } each), by the game's icon for each tier
   const ugLegendHTML = (list) => [4, 3].map((i) => list.filter((x) => x.t === i).map((x) => x.f)).map((fs, j) => (fs.length
